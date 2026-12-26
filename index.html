@@ -210,19 +210,34 @@ function host() {
     $('codec').disabled = true;
     status('Getting your link…');
 
-    peer = new Peer(myId());
+    openPeer(myId(), 0);
+  };
+
+  // The link service can hold an old link for a few seconds after a reload or a stop.
+  // Retry quietly, and if it stays taken, switch to a fresh link.
+  function openPeer(id, tries) {
+    if (!stream) return;
+    peer = new Peer(id);
     peer.on('open', id => {
       $('link').value = location.href.split('#')[0] + '#' + id;
       $('linkBox').classList.remove('hidden');
-      timer = setInterval(tick, 1000); tick();
+      clearInterval(timer); timer = setInterval(tick, 1000); tick();
     });
     peer.on('connection', conn => conn.on('open', () => callViewer(conn.peer)));
     peer.on('disconnected', () => { try { peer.reconnect(); } catch {} });
     peer.on('error', e => {
-      if (e.type === 'unavailable-id') status('This link is already live in another tab. Close that tab and try again.', 'err');
-      else if (e.type !== 'peer-unavailable') console.warn(e);
+      if (e.type === 'unavailable-id') {
+        try { peer.destroy(); } catch {}
+        if (tries < 5) { status('Getting your link…'); setTimeout(() => openPeer(id, tries + 1), 2000); }
+        else {
+          const fresh = 'scr-' + crypto.randomUUID().slice(0, 13);
+          try { localStorage.setItem('streamId', fresh); } catch {}
+          openPeer(fresh, 0);
+        }
+      } else if (e.type !== 'peer-unavailable') console.warn(e);
     });
-  };
+  }
+  addEventListener('pagehide', () => { if (peer) peer.destroy(); });
 
   function stop() {
     clearInterval(timer);
