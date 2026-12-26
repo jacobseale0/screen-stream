@@ -79,6 +79,7 @@
         <option value="balanced">balanced</option>
       </select>
     </label>
+    <label style="flex-direction:row;align-items:center;gap:6px;padding-bottom:10px"><input type="checkbox" id="auto" checked> Fix lag automatically</label>
     <button id="start">Start sharing</button>
     <button id="stop" class="ghost hidden">Stop</button>
   </div>
@@ -141,7 +142,7 @@ async function readStats(pc, dir) {
   return {
     w: s.frameWidth, h: s.frameHeight, fps: Math.round(s.framesPerSecond || 0),
     mbps: mbps.toFixed(1), codec: codec ? codec.mimeType.replace('video/', '') : '?',
-    limit: s.qualityLimitationReason, encoder: s.encoderImplementation
+    limit: s.qualityLimitationReason, encoder: s.encoderImplementation, raw: s
   };
 }
 
@@ -151,6 +152,26 @@ if (roomId) viewer(); else host();
 function host() {
   $('host').classList.remove('hidden');
   let stream = null, peer = null, calls = new Set(), timer = null;
+  let friend = null, friendAt = 0, cause = null, causeFor = 0, cooldown = 0, fixNote = '';
+
+  // Step one setting down a notch. Returns the new label, or null if already at the lowest.
+  function stepDown(id) {
+    const sel = $(id), opts = [...sel.options].map(o => +o.value);
+    const cur = +sel.value;
+    if (id === 'size') {
+      const capH = stream.getVideoTracks()[0].getSettings().height || 0;
+      const eff = cur && cur < capH ? cur : capH;
+      const next = opts.filter(v => v && v < eff).sort((a, b) => b - a)[0];
+      if (!next) return null;
+      sel.value = next;
+    } else {
+      const next = opts.filter(v => v < cur).sort((a, b) => b - a)[0];
+      if (!next) return null;
+      sel.value = next;
+    }
+    calls.forEach(tune);
+    return sel.options[sel.selectedIndex].text;
+  }
 
   function myId() {
     try {
@@ -197,7 +218,22 @@ function host() {
       if (s && s.w) {
         out += `\n<b>Sending</b>   ${s.w}x${s.h} at ${s.fps} fps, ${s.mbps} Mbps, ${s.codec}` +
                (s.encoder ? ` (${s.encoder})` : '') +
-               (s.limit && s.limit !== 'none' ? `\n<b>Held back by</b> ${s.limit === 'cpu' ? 'your PC (encoder)' : s.limit === 'bandwidth' ? 'the connection' : s.limit}` : '');
+               '';
+        const f = friend && Date.now() - friendAt < 3000 ? friend : null;
+        if (f) out += `\n<b>Friend sees</b> ${f.w}x${f.h} at ${f.fps} fps, ${f.decodeMs.toFixed(0)} ms to decode a frame, ${f.delayMs.toFixed(0)} ms buffer`;
+        const slow = s.fps < Math.min(set.frameRate || 60, 240) * 0.8;
+        const now = slow && s.limit === 'cpu' ? 'pc' : slow && s.limit === 'bandwidth' ? 'net'
+          : f && s.fps > 10 && (f.fps < s.fps * 0.75 || f.drop > 5 || f.decodeMs > 1000 / s.fps) ? 'friend' : null;
+        causeFor = now && now === cause ? causeFor + 1 : 0; cause = now;
+        const why = { pc: 'your PC cannot encode this fast', net: 'the connection cannot carry this much', friend: "your friend's PC cannot play this fast" }[now];
+        if (why) out += `\n<b>Lag cause</b> ${why}`;
+        if (cooldown > 0) cooldown--;
+        if (now && causeFor >= 4 && cooldown === 0 && $('auto').checked) {
+          const label = stepDown(now === 'net' ? 'bitrate' : 'size') || stepDown(now === 'net' ? 'size' : 'bitrate');
+          if (label) fixNote = `Lowered to ${label} because ${why}.`;
+          causeFor = 0; cooldown = 8;
+        }
+        if (fixNote) out += `\n<b>Auto fix</b> ${fixNote}`;
       }
     } else out += '\nWaiting for your friend to open the link.';
     status(out, 'live');
@@ -233,7 +269,10 @@ function host() {
       $('linkBox').classList.remove('hidden');
       clearInterval(timer); timer = setInterval(tick, 1000); tick();
     });
-    peer.on('connection', conn => conn.on('open', () => callViewer(conn.peer)));
+    peer.on('connection', conn => {
+      conn.on('open', () => callViewer(conn.peer));
+      conn.on('data', d => { friend = d; friendAt = Date.now(); });
+    });
     peer.on('disconnected', () => { try { peer.reconnect(); } catch {} });
     peer.on('error', e => {
       if (e.type === 'unavailable-id') {
@@ -273,12 +312,12 @@ function host() {
 function viewer() {
   $('viewer').classList.remove('hidden');
   const video = $('remote');
-  let peer = null, pc = null, retry = null;
+  let peer = null, pc = null, retry = null, conn = null, prevV = null;
   const say = t => { $('vmsg').classList.remove('hidden'); $('vtext').textContent = t; };
 
   function knock() {
     clearTimeout(retry);
-    const conn = peer.connect(roomId);
+    conn = peer.connect(roomId);
     // If nothing arrives, knock again.
     retry = setTimeout(() => { if (!pc || pc.connectionState !== 'connected') { conn.close(); knock(); } }, 8000);
   }
@@ -312,7 +351,13 @@ function viewer() {
   setInterval(async () => {
     if (!pc) { $('vstats').textContent = ''; return; }
     const s = await readStats(pc, 'inbound-rtp').catch(() => null);
-    if (s && s.w) $('vstats').textContent = `${s.w}x${s.h}  ${s.fps} fps  ${s.mbps} Mbps  ${s.codec}`;
+    if (!s || !s.w) return;
+    $('vstats').textContent = `${s.w}x${s.h}  ${s.fps} fps  ${s.mbps} Mbps  ${s.codec}`;
+    const r = s.raw, q = prevV; prevV = r;
+    const per = (a, b) => q && r[b] - q[b] > 0 ? (r[a] - q[a]) / (r[b] - q[b]) * 1000 : 0;
+    const msg = { w: s.w, h: s.h, fps: s.fps, drop: q ? r.framesDropped - q.framesDropped : 0,
+                  decodeMs: per('totalDecodeTime', 'framesDecoded'), delayMs: per('jitterBufferDelay', 'jitterBufferEmittedCount') };
+    try { if (conn && conn.open) conn.send(msg); } catch {}
   }, 1000);
 
   $('sound').onclick = () => { video.muted = !video.muted; $('sound').textContent = video.muted ? 'Sound on' : 'Sound off'; };
