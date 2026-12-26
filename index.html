@@ -99,6 +99,7 @@
   <div id="vmsg"><div id="vtext">Connecting…</div></div>
   <div id="vbar">
     <div id="vstats"></div>
+    <button id="catch" class="ghost">Catch up</button>
     <button id="sound" class="ghost">Sound on</button>
     <button id="full" class="ghost">Fullscreen</button>
   </div>
@@ -220,7 +221,7 @@ function host() {
                (s.encoder ? ` (${s.encoder})` : '') +
                '';
         const f = friend && Date.now() - friendAt < 3000 ? friend : null;
-        if (f) out += `\n<b>Friend sees</b> ${f.w}x${f.h} at ${f.fps} fps, ${f.decodeMs.toFixed(0)} ms to decode a frame, ${f.delayMs.toFixed(0)} ms buffer`;
+        if (f) out += `\n<b>Friend sees</b> ${f.w}x${f.h} at ${f.fps} fps, ${f.decodeMs.toFixed(0)} ms to decode a frame, ${f.delayMs.toFixed(0)} ms behind`;
         const slow = s.fps < Math.min(set.frameRate || 60, 240) * 0.8;
         const now = slow && s.limit === 'cpu' ? 'pc' : slow && s.limit === 'bandwidth' ? 'net'
           : f && s.fps > 10 && (f.fps < s.fps * 0.75 || f.drop > 5 || f.decodeMs > 1000 / s.fps) ? 'friend' : null;
@@ -313,6 +314,21 @@ function viewer() {
   $('viewer').classList.remove('hidden');
   const video = $('remote');
   let peer = null, pc = null, retry = null, conn = null, prevV = null;
+  let curCall = null, lateFor = 0, cool = 0, resyncs = 0, note = '';
+
+  // Jump back to live: throw away whatever the player has queued up.
+  // If that has not helped twice in a row, rebuild the connection instead.
+  function catchUp(manual) {
+    if (!pc) return;
+    if (!manual && resyncs >= 2 && curCall) { resyncs = 0; cool = 90; note = 'reconnected to catch up'; curCall.close(); return; }  // then leave it alone for a while
+    resyncs++;
+    const s = video.srcObject;
+    video.srcObject = null; video.srcObject = s;
+    pc.getReceivers().forEach(r => { try { r.jitterBufferTarget = 0; r.playoutDelayHint = 0; } catch {} });
+    video.play().catch(() => {});
+    note = 'caught up';
+    setTimeout(() => { if (note === 'caught up') note = ''; }, 4000);
+  }
   const say = t => { $('vmsg').classList.remove('hidden'); $('vtext').textContent = t; };
 
   function knock() {
@@ -328,7 +344,7 @@ function viewer() {
     peer.on('call', call => {
       // Ask the sender to start at a high bitrate instead of ramping up from a blurry picture.
       call.answer(undefined, { sdpTransform: sdp => sdp.replace(/^(a=fmtp:\d+ .*)$/gm, '$1;x-google-start-bitrate=6000') });
-      pc = call.peerConnection;
+      pc = call.peerConnection; curCall = call; prevV = null; lateFor = 0;
       call.on('stream', s => {
         video.srcObject = s;
         pc.getReceivers().forEach(r => { try { r.jitterBufferTarget = 0; r.playoutDelayHint = 0; } catch {} });
@@ -336,7 +352,7 @@ function viewer() {
         $('vmsg').classList.add('hidden');
         clearTimeout(retry);
       });
-      const gone = () => { say('Stream ended. Waiting for it to come back…'); video.srcObject = null; pc = null; retry = setTimeout(knock, 3000); };
+      const gone = () => { say('Stream ended. Waiting for it to come back…'); video.srcObject = null; pc = null; clearTimeout(retry); retry = setTimeout(knock, 3000); };
       call.on('close', gone);
       pc.addEventListener('connectionstatechange', () => { if (pc && ['failed', 'disconnected'].includes(pc.connectionState)) gone(); });
     });
@@ -352,14 +368,21 @@ function viewer() {
     if (!pc) { $('vstats').textContent = ''; return; }
     const s = await readStats(pc, 'inbound-rtp').catch(() => null);
     if (!s || !s.w) return;
-    $('vstats').textContent = `${s.w}x${s.h}  ${s.fps} fps  ${s.mbps} Mbps  ${s.codec}`;
     const r = s.raw, q = prevV; prevV = r;
     const per = (a, b) => q && r[b] - q[b] > 0 ? (r[a] - q[a]) / (r[b] - q[b]) * 1000 : 0;
+    // Time from a frame arriving to it being ready to show. Normally well under 100 ms.
+    const behind = Math.max(per('totalProcessingDelay', 'framesDecoded'), per('jitterBufferDelay', 'jitterBufferEmittedCount'));
+    $('vstats').textContent = `${s.w}x${s.h}  ${s.fps} fps  ${s.mbps} Mbps  ${s.codec}  ${behind.toFixed(0)} ms behind` + (note ? `  (${note})` : '');
+    if (cool > 0) cool--;
+    lateFor = behind > 250 ? lateFor + 1 : 0;
+    if (behind < 120 && cool === 0) resyncs = 0;
+    if (lateFor >= 3 && cool === 0 && !document.hidden) { lateFor = 0; cool = 8; catchUp(false); }
     const msg = { w: s.w, h: s.h, fps: s.fps, drop: q ? r.framesDropped - q.framesDropped : 0,
-                  decodeMs: per('totalDecodeTime', 'framesDecoded'), delayMs: per('jitterBufferDelay', 'jitterBufferEmittedCount') };
+                  decodeMs: per('totalDecodeTime', 'framesDecoded'), delayMs: behind };
     try { if (conn && conn.open) conn.send(msg); } catch {}
   }, 1000);
 
+  $('catch').onclick = () => catchUp(true);
   $('sound').onclick = () => { video.muted = !video.muted; $('sound').textContent = video.muted ? 'Sound on' : 'Sound off'; };
   $('full').onclick = () => { (document.fullscreenElement ? document.exitFullscreen() : $('viewer').requestFullscreen()).catch(() => {}); };
   video.ondblclick = $('full').onclick;
