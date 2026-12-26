@@ -57,10 +57,19 @@
     </label>
     <label>Bitrate
       <select id="bitrate">
-        <option value="20">20 Mbps</option>
+        <option value="8">8 Mbps</option>
+        <option value="20" selected>20 Mbps</option>
         <option value="40">40 Mbps</option>
-        <option value="80" selected>80 Mbps</option>
+        <option value="80">80 Mbps</option>
         <option value="150">150 Mbps</option>
+      </select>
+    </label>
+    <label>Send size
+      <select id="size">
+        <option value="0">Full screen size</option>
+        <option value="1440" selected>1440p</option>
+        <option value="1080">1080p</option>
+        <option value="720">720p</option>
       </select>
     </label>
     <label>If the PC can't keep up
@@ -160,7 +169,8 @@ function host() {
     if (!p.encodings || !p.encodings.length) p.encodings = [{}];
     p.encodings[0].maxBitrate = +$('bitrate').value * 1e6;
     p.encodings[0].maxFramerate = 240;
-    p.encodings[0].scaleResolutionDownBy = 1;
+    const capH = stream.getVideoTracks()[0].getSettings().height || 0, wantH = +$('size').value;
+    p.encodings[0].scaleResolutionDownBy = wantH && capH > wantH ? capH / wantH : 1;
     p.degradationPreference = $('prio').value;
     try { await sender.setParameters(p); } catch (e) { console.warn('setParameters', e); }
   }
@@ -193,7 +203,7 @@ function host() {
     status(out, 'live');
   }
 
-  $('bitrate').onchange = $('prio').onchange = () => calls.forEach(tune);
+  $('bitrate').onchange = $('size').onchange = $('prio').onchange = () => calls.forEach(tune);
 
   $('start').onclick = async () => {
     try {
@@ -278,7 +288,7 @@ function viewer() {
     peer.on('open', knock);
     peer.on('call', call => {
       // Ask the sender to start at a high bitrate instead of ramping up from a blurry picture.
-      call.answer(undefined, { sdpTransform: sdp => sdp.replace(/^(a=fmtp:\d+ .*)$/gm, '$1;x-google-start-bitrate=20000;x-google-min-bitrate=2000') });
+      call.answer(undefined, { sdpTransform: sdp => sdp.replace(/^(a=fmtp:\d+ .*)$/gm, '$1;x-google-start-bitrate=6000') });
       pc = call.peerConnection;
       call.on('stream', s => {
         video.srcObject = s;
